@@ -18,7 +18,7 @@ __all__ = [
     "supports_block_sparse",
 ]
 
-_SOURCE = r"""
+_SOURCE_PREFIX = r"""
   using F = SmlaFrag;
   using ScoreTile = SmlaTile<F, 32>;
   using OutTile = SmlaTile<F, DV>;
@@ -41,6 +41,7 @@ _SOURCE = r"""
                  + threadgroup_position_in_grid.x;
   const int begin = clamp(row_offsets[row], 0, kv_tiles_shape[0]);
   const int end = clamp(row_offsets[row + 1], begin, kv_tiles_shape[0]);
+FULL_TILE_BOUND
 
   const long q_head = (long(b) * H + h) * Q;
   const long kv_head = (long(b) * KH + h / (H / KH)) * K;
@@ -64,12 +65,13 @@ _SOURCE = r"""
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (int i = begin; i < end; i++) {
+"""
+
+_TILE_LOOP = r"""
+    for (int i = TILE_BEGIN; i < TILE_END; i++) {
       const int tile = kv_tiles[i];
       if (uint(tile) >= uint((k_len + long(BK) - 1) / BK)) continue;
-      const int part = partial_index[i];
-      const long bits_base = long(part) * BQ * (BK / 32);
-      if (part >= 0 && bits_base + BQ * (BK / 32) > partial_bits_shape[0]) continue;
+TILE_MASK_SETUP
       const long tile_base = long(tile) * BK;
       for (int chunk = 0; chunk < BK && tile_base + chunk < k_len; chunk += 32) {
         const int k_base = int(tile_base + chunk);
@@ -104,15 +106,14 @@ _SOURCE = r"""
         SMLA_UNROLL for (short r = 0; r < 2; r++) {
           const int local_q = qr + 8 * r;
           const bool live = q_base + local_q < q_len;
-          const uint bits = part < 0 ? ~0u :
-              partial_bits[bits_base + local_q * (BK / 32) + chunk / 32];
+TILE_MASK_BITS
           bool valid[ScoreTile::kCols];
           float mx_row = m[r];
           SMLA_UNROLL for (short c = 0; c < ScoreTile::kCols; c++) {
             const short col = ScoreTile::col(c, fn);
             const float score = s.at(r, c) * scale[0];
             const bool finite = (as_type<uint>(score) & 0x7f800000u) != 0x7f800000u;
-            valid[c] = live && k_base + col < k_len && (bits & (1u << col)) && finite;
+            valid[c] = live && k_base + col < k_len && TILE_MASK_PREDICATE finite;
             s.at(r, c) = valid[c] ? score : -FLT_MAX;
             mx_row = max(mx_row, s.at(r, c));
           }
@@ -150,6 +151,9 @@ _SOURCE = r"""
         threadgroup_barrier(mem_flags::mem_threadgroup);
       }
     }
+"""
+
+_SOURCE_SUFFIX = r"""
   }
 
   SMLA_UNROLL for (short r = 0; r < 2; r++) {
@@ -165,18 +169,52 @@ _SOURCE = r"""
 """
 
 
-@lru_cache(maxsize=4)
-def _kernel(variant, return_lse):
+def _tile_loop(begin, end, kind):
+    setup = bits = predicate = ""
+    if kind != "full":
+        invalid_part = "part < 0 || " if kind == "partial" else "part >= 0 && "
+        setup = f"""      const int part = partial_index[i];
+      const long bits_base = long(part) * BQ * (BK / 32);
+      if ({invalid_part}bits_base + BQ * (BK / 32) > partial_bits_shape[0]) continue;"""
+        default_bits = "part < 0 ? ~0u : " if kind == "shared" else ""
+        bits = (
+            f"          const uint bits = {default_bits}"
+            "partial_bits[bits_base + local_q * (BK / 32) + chunk / 32];"
+        )
+        predicate = "(bits & (1u << col)) && "
+    return (
+        _TILE_LOOP.replace("TILE_BEGIN", begin)
+        .replace("TILE_END", end)
+        .replace("TILE_MASK_SETUP", setup)
+        .replace("TILE_MASK_BITS", bits)
+        .replace("TILE_MASK_PREDICATE ", predicate)
+    )
+
+
+def _kernel_source(split_blocks):
+    if split_blocks:
+        bound = "  const int full_end = clamp(full_ends[row], begin, end);"
+        loops = _tile_loop("begin", "full_end", "full") + _tile_loop(
+            "full_end", "end", "partial"
+        )
+    else:
+        bound = ""
+        loops = _tile_loop("begin", "end", "shared")
+    return _SOURCE_PREFIX.replace("FULL_TILE_BOUND", bound) + loops + _SOURCE_SUFFIX
+
+
+@lru_cache(maxsize=8)
+def _kernel(variant, return_lse, split_blocks=False):
     stats = "if (fn == 0) lse[output_row] = l[r] > 0 ? m[r] + log(l[r]) : -INFINITY;"
-    source = _SOURCE.replace("WRITE_LSE", stats if return_lse else "").replace(
+    source = _kernel_source(split_blocks)
+    source = source.replace("WRITE_LSE", stats if return_lse else "").replace(
         "QK_UNROLL", f'_Pragma("clang loop unroll_count({variant.qk_unroll})")'
     )
-    return mx.fast.metal_kernel(
-        name=f"block_sparse_{variant.name}" + ("_lse" if return_lse else ""),
-        input_names=[
-            "q",
-            "k",
-            "v",
+    input_names = ["q", "k", "v"]
+    if split_blocks:
+        input_names.append("full_ends")
+    input_names.extend(
+        [
             "row_offsets",
             "kv_tiles",
             "partial_index",
@@ -185,7 +223,14 @@ def _kernel(variant, return_lse):
             "kv_lengths",
             "layout",
             "scale",
-        ],
+        ]
+    )
+    name = f"block_sparse_{variant.name}"
+    if split_blocks:
+        name += "_split"
+    return mx.fast.metal_kernel(
+        name=name + ("_lse" if return_lse else ""),
+        input_names=input_names,
         output_names=["out", "lse"] if return_lse else ["out"],
         header=_HEADER + variant.header,
         source=source,
@@ -281,6 +326,7 @@ def block_sparse_attention(
     *,
     scale=None,
     backend="auto",
+    split_blocks=False,
     return_lse=False,
     max_dense_elements=16_777_216,
 ):
@@ -289,6 +335,7 @@ def block_sparse_attention(
     Backend can be auto, reference, simdgroup_matrix, or tensor_ops. Auto
     uses the bounded reference when Metal cannot run the inputs. A forced
     Metal backend raises on unsupported inputs. The Metal path is forward only.
+    Set split_blocks to traverse full and partial tiles separately on Metal.
     """
     scale = _validate(q, k, v, mask, scale)
     if backend not in ("auto", "reference", *VARIANTS):
@@ -309,12 +356,13 @@ def block_sparse_attention(
         return (out, mx.full((b, h, qt), -mx.inf, mx.float32)) if return_lse else out
 
     nthreads = 2 * mask.block_q
-    results = _kernel(VARIANTS[variant], return_lse)(
+    metadata = mask._split_metal_inputs if split_blocks else mask._metal_inputs
+    results = _kernel(VARIANTS[variant], return_lse, split_blocks)(
         inputs=[
             q,
             k,
             v,
-            *mask._metal_inputs,
+            *metadata,
             mx.array([mask.mask_batches, mask.mask_heads], mx.int32),
             mx.array([scale], mx.float32),
         ],

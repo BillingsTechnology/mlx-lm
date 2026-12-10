@@ -50,7 +50,13 @@ def _case(model, layers, tokens, args, pattern):
     def sparse_attention(layout):
         def attention(q, k, v, cache, scale, mask):
             return block_sparse_attention(
-                q, k, v, layout, scale=scale, backend=args.backend
+                q,
+                k,
+                v,
+                layout,
+                scale=scale,
+                backend=args.backend,
+                split_blocks=args.split_blocks,
             )
 
         return attention
@@ -138,6 +144,11 @@ def main():
         default="simdgroup_matrix",
     )
     parser.add_argument("--warmup", type=int, default=2)
+    parser.add_argument(
+        "--split-blocks",
+        action="store_true",
+        help="Traverse full and partial tiles separately on Metal",
+    )
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-mask-elements", type=int, default=67_108_864)
@@ -184,6 +195,7 @@ def main():
                 "block_q": args.block_q,
                 "block_kv": args.block_kv,
                 "backend": args.backend,
+                "split_blocks": args.split_blocks,
                 "document_size": args.document_size,
                 "seed": args.seed,
                 "warmup": args.warmup,

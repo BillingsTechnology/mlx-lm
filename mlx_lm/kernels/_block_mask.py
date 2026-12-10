@@ -121,10 +121,28 @@ class BlockMask:
 
     @cached_property
     def _metal_inputs(self):
+        return self._make_metal_inputs(self.kv_tiles, self._partial_index)
+
+    @cached_property
+    def _split_metal_inputs(self):
+        rows = np.repeat(
+            np.arange(self.row_offsets.size - 1), np.diff(self.row_offsets)
+        )
+        # Keep tile order within each full or partial span.
+        order = np.lexsort((self.tile_kind, rows))
+        full_ends = self.row_offsets[:-1] + np.bincount(
+            rows[self.tile_kind == 0], minlength=self.row_offsets.size - 1
+        )
+        return (
+            mx.array(full_ends, mx.int32),
+            *self._make_metal_inputs(self.kv_tiles[order], self._partial_index[order]),
+        )
+
+    def _make_metal_inputs(self, kv_tiles, partial_index):
         return (
             mx.array(self.row_offsets),
-            mx.array(self.kv_tiles),
-            mx.array(self._partial_index, dtype=mx.int32),
+            mx.array(kv_tiles),
+            mx.array(partial_index, dtype=mx.int32),
             mx.array(
                 self.partial_bits.ravel() if self.partial_bits.size else [0], mx.uint32
             ),

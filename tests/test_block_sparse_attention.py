@@ -146,10 +146,17 @@ class TestBlockMask(unittest.TestCase):
 
 
 class TestBlockSparseAttention(unittest.TestCase):
-    def _check(self, qkv, mask, keep, dtype, backend, scale=None):
+    def _check(
+        self, qkv, mask, keep, dtype, backend, scale=None, *, split_blocks=False
+    ):
         expected, expected_lse = _oracle(*qkv, keep, scale)
         out, lse = block_sparse_attention(
-            *qkv, mask, scale=scale, backend=backend, return_lse=True
+            *qkv,
+            mask,
+            scale=scale,
+            backend=backend,
+            return_lse=True,
+            split_blocks=split_blocks,
         )
         mx.eval(out, lse)
         self.assertEqual(out.dtype, dtype)
@@ -224,7 +231,16 @@ class TestBlockSparseAttention(unittest.TestCase):
             for dtype in (mx.float16, mx.bfloat16):
                 with self.subTest(variant=variant, dtype=dtype):
                     qkv = _inputs(dtype, 2, qt, kt, noncontiguous=True)
-                    self._check(qkv, mask, keep, dtype, variant)
+                    for split_blocks in (False, True):
+                        with self.subTest(split_blocks=split_blocks):
+                            self._check(
+                                qkv,
+                                mask,
+                                keep,
+                                dtype,
+                                variant,
+                                split_blocks=split_blocks,
+                            )
 
     @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
     def test_metal_alternating_short_and_long_csr_rows(self):

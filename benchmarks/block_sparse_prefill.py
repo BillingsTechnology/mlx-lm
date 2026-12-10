@@ -223,7 +223,13 @@ def _case(args, qt, kt, bq, bk, pattern, density):
 
     def sparse(block_mask):
         return block_sparse_attention(
-            q, k, v, block_mask, scale=scale, backend=args.backend
+            q,
+            k,
+            v,
+            block_mask,
+            scale=scale,
+            backend=args.backend,
+            split_blocks=args.split_blocks,
         )
 
     def cached_mask():
@@ -315,6 +321,11 @@ def main():
     )
     parser.add_argument("--indexed", action="store_true")
     parser.add_argument("--check", action="store_true")
+    parser.add_argument(
+        "--split-blocks",
+        action="store_true",
+        help="Traverse full and partial tiles separately on Metal",
+    )
     parser.add_argument("--max-mask-elements", type=int, default=67_108_864)
     parser.add_argument("--max-index-elements", type=int, default=8_388_608)
     parser.add_argument(
@@ -367,6 +378,7 @@ def main():
                 "device": mx.device_info(),
                 "mlx_version": mx.__version__,
                 "backend": args.backend,
+                "split_blocks": args.split_blocks,
                 "dtype": args.dtype,
                 "heads": args.heads,
                 "kv_heads": args.kv_heads,
